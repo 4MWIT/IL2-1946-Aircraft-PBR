@@ -1,0 +1,2433 @@
+diff --git a/core_wrapper/CMakeLists.txt b/core_wrapper/CMakeLists.txt
+index 9017395..6d44cc3 100644
+--- a/core_wrapper/CMakeLists.txt
++++ b/core_wrapper/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(SRCS
+   core/core.cpp
+   core/map.cpp
+   core/render_state.cpp
++  core/aircraft_material_mask.cpp
+   core/scene.cpp
+   jni_wrapper/jni_wrapper.cpp
+   gl_wrapper/gl_wrapper_main.cpp
+@@ -28,6 +29,7 @@ set(SRCS
+ set(JNI_WRAPPER_CLASSES
+   rts.Time
+   il2.engine.RenderContext
++  il2.engine.HierMesh
+   il2.engine.Camera
+   il2.engine.Landscape
+   il2.engine.Render
+@@ -35,17 +37,17 @@ set(JNI_WRAPPER_CLASSES
+ )
+ 
+ 
+-add_executable(jni_generator jni_wrapper/generate_meta_code.cpp)
+-target_link_libraries(jni_generator render_util_util)
+-
+-set(generator_cmd $<TARGET_FILE:jni_generator>)
+-
+-
+-if(platform_mingw)
+-  if(NOT CMAKE_HOST_WIN32)
++if(HOST_JNI_GENERATOR)
++  add_custom_target(jni_generator DEPENDS "${HOST_JNI_GENERATOR}")
++  set(generator_cmd "${HOST_JNI_GENERATOR}")
++else()
++  add_executable(jni_generator jni_wrapper/generate_meta_code.cpp)
++  target_link_libraries(jni_generator render_util_util)
++  set(generator_cmd $<TARGET_FILE:jni_generator>)
++  if(platform_mingw AND NOT CMAKE_HOST_WIN32)
+     set(generator_cmd wine ${generator_cmd})
+-  endif(NOT CMAKE_HOST_WIN32)
+-endif(platform_mingw)
++  endif()
++endif()
+ 
+ set(jni_generator_output_dir ${CMAKE_CURRENT_BINARY_DIR}/_generated/jni_wrapper)
+ 
+diff --git a/core_wrapper/core/aircraft_material_mask.cpp b/core_wrapper/core/aircraft_material_mask.cpp
+new file mode 100644
+index 0000000..ab4e41f
+--- /dev/null
++++ b/core_wrapper/core/aircraft_material_mask.cpp
+@@ -0,0 +1,1040 @@
++/**
++ *    IL-2 Graphics Extender — Metallic Aircraft PBR Mod
++ *    Automatic per-aircraft UV material mask generator from SFS hier.him + .msh.
++ */
++
++#include "aircraft_material_mask.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <mutex>
++#include <sstream>
++#include <unordered_map>
++
++#ifndef IL2GE_MASK_NO_SFS
++#include <log.h>
++#include <misc.h>
++#include <sfs.h>
++#endif
++
++namespace il2ge::pbr_mask
++{
++namespace
++{
++
++inline std::string toLowerAscii(std::string s)
++{
++  for (char &c : s)
++    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++  return s;
++}
++
++inline std::string trimCopy(const std::string &s)
++{
++  size_t b = 0;
++  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
++    ++b;
++  size_t e = s.size();
++  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
++    --e;
++  return s.substr(b, e - b);
++}
++
++inline std::string normalizeSlashes(std::string s)
++{
++  for (char &c : s)
++  {
++    if (c == '\\')
++      c = '/';
++  }
++  return s;
++}
++
++inline bool matchWildcardCI(const char *pat, const char *str)
++{
++  // Iterative wildcard match (* and ?) with backtracking, case-insensitive.
++  const char *star_pat = nullptr;
++  const char *star_str = nullptr;
++  while (*str)
++  {
++    const char pc = static_cast<char>(std::tolower(static_cast<unsigned char>(*pat)));
++    const char sc = static_cast<char>(std::tolower(static_cast<unsigned char>(*str)));
++    if (pc == '?' || pc == sc)
++    {
++      ++pat;
++      ++str;
++    }
++    else if (pc == '*')
++    {
++      star_pat = pat++;
++      star_str = str;
++    }
++    else if (star_pat)
++    {
++      pat = star_pat + 1;
++      str = ++star_str;
++    }
++    else
++    {
++      return false;
++    }
++  }
++  while (*pat == '*')
++    ++pat;
++  return *pat == '\0';
++}
++
++inline int patternSpecificity(const std::string &pat)
++{
++  int score = 0;
++  for (char c : pat)
++  {
++    if (c != '*' && c != '?')
++      ++score;
++  }
++  return score;
++}
++
++inline bool parseMaterialClass(const std::string &raw, MaterialClass &out)
++{
++  const std::string v = toLowerAscii(trimCopy(raw));
++  if (v == "bare_metal" || v == "baremetal" || v == "aluminum" || v == "polished_metal")
++  {
++    out = MaterialClass::BareMetal;
++    return true;
++  }
++  if (v == "metal" || v == "painted_metal" || v == "dural" || v == "duralumin")
++  {
++    out = MaterialClass::PaintedMetal;
++    return true;
++  }
++  if (v == "satin_metal")
++  {
++    out = MaterialClass::SatinMetal;
++    return true;
++  }
++  if (v == "wood" || v == "plywood" || v == "lacquered_wood" || v == "delta")
++  {
++    out = MaterialClass::Wood;
++    return true;
++  }
++  if (v == "fabric" || v == "linen" || v == "cloth" || v == "canvas")
++  {
++    out = MaterialClass::Fabric;
++    return true;
++  }
++  return false;
++}
++
++int chunkPatternPriority(const std::string &pat)
++{
++  const std::string l = toLowerAscii(pat);
++  if (l.find("flap") != std::string::npos ||
++      l.find("arone") != std::string::npos ||
++      l.find("aileron") != std::string::npos ||
++      l.find("rudder") != std::string::npos ||
++      l.find("vator") != std::string::npos ||
++      l.find("elev") != std::string::npos)
++  {
++    return 3;
++  }
++  if (l.find("engine") != std::string::npos || l.find("cowl") != std::string::npos)
++    return 2;
++  return 1;
++}
++
++bool shouldSkipHierChunk(const std::string &chunk_name)
++{
++  const std::string cl = toLowerAscii(chunk_name);
++  // Skip damage states (_D1.._D9) and broken-off internal caps (_CAP)
++  for (size_t i = 0; i + 2 < cl.size(); ++i)
++  {
++    if (cl[i] == '_' && cl[i + 1] == 'd' && cl[i + 2] >= '1' && cl[i + 2] <= '9')
++      return true;
++  }
++  if (cl.size() >= 4 && cl.compare(cl.size() - 4, 4, "_cap") == 0)
++    return true;
++
++  static constexpr const char *kSkipSubstrings[] = {
++    "prop", "pilot", "head", "seat", "blister", "canopy",
++    "turret", "wheel", "gear", "gun", "bomb", "tank",
++    "rack", "wire", "hook", "bay", "shadow", "rotor", "mask"
++  };
++  for (const char *sub : kSkipSubstrings)
++  {
++    if (cl.find(sub) != std::string::npos)
++      return true;
++  }
++  return false;
++}
++
++bool isExteriorSkinMaterial(const std::string &mat_name)
++{
++  const std::string ml = toLowerAscii(mat_name);
++  if (ml.empty())
++    return false;
++  static constexpr const char *kNonSkinSubstrings[] = {
++    "glass", "pilot", "wheel", "tire", "gear", "overlay",
++    "gore", "cockpit", "interior", "gauge", "dial", "gun",
++    "bomb", "prop", "spin", "exhaust", "flame", "shadow",
++    "fake", "light", "mirror", "wire", "rope", "cable"
++  };
++  for (const char *sub : kNonSkinSubstrings)
++  {
++    if (ml.find(sub) != std::string::npos)
++      return false;
++  }
++  return true;
++}
++
++std::string resolveRelativePath(const std::string &base_dir, std::string mesh_ref)
++{
++  mesh_ref = normalizeSlashes(trimCopy(mesh_ref));
++  if (mesh_ref.empty())
++    return {};
++
++  std::string lower_ref = toLowerAscii(mesh_ref);
++  if (lower_ref.size() < 4 || lower_ref.compare(lower_ref.size() - 4, 4, ".msh") != 0)
++    mesh_ref += ".msh";
++
++  std::string combined = base_dir;
++  if (!combined.empty() && combined.back() != '/')
++    combined.push_back('/');
++  combined += mesh_ref;
++
++  // Collapse '.' and '..' path segments cleanly
++  std::vector<std::string> parts;
++  std::stringstream ss(combined);
++  std::string seg;
++  while (std::getline(ss, seg, '/'))
++  {
++    if (seg.empty() || seg == ".")
++      continue;
++    if (seg == "..")
++    {
++      if (!parts.empty())
++        parts.pop_back();
++    }
++    else
++    {
++      parts.push_back(seg);
++    }
++  }
++  std::string out;
++  for (size_t i = 0; i < parts.size(); ++i)
++  {
++    if (i > 0)
++      out.push_back('/');
++    out += parts[i];
++  }
++  return out;
++}
++
++struct HierChunkEntry
++{
++  std::string name;
++  std::string mesh_path;
++};
++
++std::vector<HierChunkEntry> parseHierHim(const std::string &him_text,
++                                         const std::string &him_dir)
++{
++  std::vector<HierChunkEntry> entries;
++  std::istringstream iss(him_text);
++  std::string line;
++  std::string cur_chunk;
++  std::string cur_mesh;
++
++  auto flush = [&]()
++  {
++    if (!cur_chunk.empty() && !cur_mesh.empty() && !shouldSkipHierChunk(cur_chunk))
++    {
++      std::string resolved = resolveRelativePath(him_dir, cur_mesh);
++      if (!resolved.empty())
++        entries.push_back({cur_chunk, resolved});
++    }
++  };
++
++  while (std::getline(iss, line))
++  {
++    line = trimCopy(line);
++    if (line.empty() || line[0] == ';' || (line.size() >= 2 && line[0] == '/' && line[1] == '/'))
++      continue;
++    if (line.front() == '[' && line.back() == ']')
++    {
++      flush();
++      cur_chunk = trimCopy(line.substr(1, line.size() - 2));
++      cur_mesh.clear();
++    }
++    else if (line.size() > 5 &&
++             toLowerAscii(line.substr(0, 4)) == "mesh" &&
++             std::isspace(static_cast<unsigned char>(line[4])))
++    {
++      cur_mesh = trimCopy(line.substr(5));
++    }
++  }
++  flush();
++  return entries;
++}
++
++struct MshData
++{
++  struct UV { float u, v; };
++  struct Tri { uint16_t a, b, c; };
++  struct Group
++  {
++    uint32_t material = 0;
++    uint32_t first_vertex = 0;
++    uint32_t vertex_count = 0;
++    uint32_t first_face = 0;
++    uint32_t face_count = 0;
++  };
++  std::vector<std::string> materials;
++  std::vector<UV> uvs;
++  std::vector<Tri> faces;
++  std::vector<Group> groups;
++};
++
++inline uint16_t readU16LE(const uint8_t *p)
++{
++  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
++}
++
++inline uint32_t readU32LE(const uint8_t *p)
++{
++  return static_cast<uint32_t>(p[0]) |
++         (static_cast<uint32_t>(p[1]) << 8) |
++         (static_cast<uint32_t>(p[2]) << 16) |
++         (static_cast<uint32_t>(p[3]) << 24);
++}
++
++inline int16_t readS16LE(const uint8_t *p)
++{
++  return static_cast<int16_t>(readU16LE(p));
++}
++
++inline int32_t readS24LE(const uint8_t *p)
++{
++  int32_t v = static_cast<int32_t>(p[0]) |
++              (static_cast<int32_t>(p[1]) << 8) |
++              (static_cast<int32_t>(p[2]) << 16);
++  if (v & 0x800000)
++    v -= 0x1000000;
++  return v;
++}
++
++inline float readF32LE(const uint8_t *p)
++{
++  float f = 0.0f;
++  std::memcpy(&f, p, 4);
++  return f;
++}
++
++bool parseBinaryMsh(const uint8_t *data, size_t size, MshData &out)
++{
++  if (size < 28)
++    return false;
++  const uint32_t magic = readU32LE(data);
++  const uint32_t file_len = readU32LE(data + 4);
++  const uint32_t nsec = readU32LE(data + 8);
++  const uint32_t t1 = readU32LE(data + 16);
++  const uint32_t t3 = readU32LE(data + 24);
++  if (magic != 0x00534201u || file_len != size || t1 > size || t3 + 4 > size)
++    return false;
++  if (nsec == 0 || t1 + 12 * nsec > size)
++    return false;
++
++  struct SecMeta
++  {
++    std::string name;
++    uint32_t first = 0;
++    uint32_t count = 0;
++    uint16_t kind = 0;
++  };
++  std::vector<SecMeta> sections;
++  sections.reserve(nsec);
++
++  size_t pos = 28;
++  for (uint32_t i = 0; i < nsec; ++i)
++  {
++    if (pos >= t1)
++      return false;
++    size_t end = pos;
++    while (end < t1 && data[end] != 0)
++      ++end;
++    if (end >= t1)
++      return false;
++    // Skip leading length byte in table strings ("[Section]")
++    std::string sname;
++    if (end > pos + 1)
++    {
++      sname.assign(reinterpret_cast<const char *>(data + pos + 1), end - pos - 1);
++      if (sname.size() >= 2 && sname.front() == '[' && sname.back() == ']')
++        sname = sname.substr(1, sname.size() - 2);
++    }
++    const size_t meta_off = t1 + 12 * i;
++    SecMeta sm;
++    sm.name = std::move(sname);
++    sm.first = readU32LE(data + meta_off + 4);
++    sm.count = readU16LE(data + meta_off + 8);
++    sm.kind = readU16LE(data + meta_off + 10);
++    sections.push_back(std::move(sm));
++    pos = end + 1;
++  }
++
++  const uint32_t data_start = readU32LE(data + t3);
++  if (data_start < t3 + 4 || data_start > size)
++    return false;
++  const uint32_t nch = (data_start - t3) / 4 - 1;
++  std::vector<uint32_t> chunk_offs(nch);
++  std::vector<uint32_t> chunk_sizes(nch);
++  uint32_t cur = data_start;
++  for (uint32_t i = 0; i < nch; ++i)
++  {
++    const uint32_t sz = readU32LE(data + t3 + 4 + 4 * i);
++    if (cur > size || sz > size - cur)
++      return false;
++    chunk_offs[i] = cur;
++    chunk_sizes[i] = sz;
++    cur += sz;
++  }
++
++  auto findSec = [&](const char *name) -> const SecMeta*
++  {
++    for (const auto &s : sections)
++    {
++      if (s.name == name)
++        return &s;
++    }
++    return nullptr;
++  };
++
++  const SecMeta *s_mats = findSec("Materials");
++  const SecMeta *s_mm = findSec("MaterialMapping");
++  const SecMeta *s_fa = findSec("Faces");
++  const SecMeta *s_fg = findSec("FaceGroups");
++  if (!s_mats || !s_mm || !s_fa || !s_fg)
++    return false;
++
++  auto validRange = [&](const SecMeta *s)
++  {
++    return s->first <= nch && s->count <= nch - s->first;
++  };
++  if (!validRange(s_mats) || !validRange(s_mm) || !validRange(s_fa) || !validRange(s_fg))
++    return false;
++
++  // Materials: length-prefixed (len + 1) strings
++  {
++    std::vector<uint8_t> blob;
++    for (uint32_t r = s_mats->first; r < s_mats->first + s_mats->count; ++r)
++    {
++      const uint8_t *p = data + chunk_offs[r];
++      blob.insert(blob.end(), p, p + chunk_sizes[r]);
++    }
++    size_t i = 0;
++    while (i < blob.size())
++    {
++      const uint8_t l = blob[i];
++      if (l == 0 || i + l > blob.size())
++        break;
++      std::string m(reinterpret_cast<const char *>(blob.data() + i + 1), l - 1);
++      while (!m.empty() && m.back() == '\0')
++        m.pop_back();
++      out.materials.push_back(std::move(m));
++      i += l;
++    }
++  }
++
++  // MaterialMapping UVs: kind=3 (int24/65536), kind=4 (float32 pair)
++  for (uint32_t r = s_mm->first; r < s_mm->first + s_mm->count; ++r)
++  {
++    const uint8_t *p = data + chunk_offs[r];
++    const uint32_t sz = chunk_sizes[r];
++    if (s_mm->kind == 3)
++    {
++      for (uint32_t off = 0; off + 6 <= sz; off += 6)
++      {
++        const float u = static_cast<float>(readS24LE(p + off)) / 65536.0f;
++        const float v = static_cast<float>(readS24LE(p + off + 3)) / 65536.0f;
++        out.uvs.push_back({u, v});
++      }
++    }
++    else if (s_mm->kind == 4)
++    {
++      for (uint32_t off = 0; off + 8 <= sz; off += 8)
++      {
++        out.uvs.push_back({readF32LE(p + off), readF32LE(p + off + 4)});
++      }
++    }
++  }
++  if (out.uvs.empty())
++    return false;
++
++  // Faces: kind=257 (int8 delta wrap 0xFF), kind=258 (int16 delta wrap 0xFFFF)
++  {
++    uint32_t seen = 0;
++    const uint32_t mask = (s_fa->kind == 257) ? 0xFFu : 0xFFFFu;
++    for (uint32_t r = s_fa->first; r < s_fa->first + s_fa->count; ++r)
++    {
++      const uint8_t *p = data + chunk_offs[r];
++      const uint32_t sz = chunk_sizes[r];
++      if (s_fa->kind == 257)
++      {
++        for (uint32_t off = 0; off + 3 <= sz; off += 3)
++        {
++          seen = (seen + static_cast<int32_t>(static_cast<int8_t>(p[off]))) & mask;
++          const uint16_t i0 = static_cast<uint16_t>(seen);
++          seen = (seen + static_cast<int32_t>(static_cast<int8_t>(p[off + 1]))) & mask;
++          const uint16_t i1 = static_cast<uint16_t>(seen);
++          seen = (seen + static_cast<int32_t>(static_cast<int8_t>(p[off + 2]))) & mask;
++          const uint16_t i2 = static_cast<uint16_t>(seen);
++          out.faces.push_back({i0, i1, i2});
++        }
++      }
++      else if (s_fa->kind == 258)
++      {
++        for (uint32_t off = 0; off + 6 <= sz; off += 6)
++        {
++          seen = (seen + static_cast<int32_t>(readS16LE(p + off))) & mask;
++          const uint16_t i0 = static_cast<uint16_t>(seen);
++          seen = (seen + static_cast<int32_t>(readS16LE(p + off + 2))) & mask;
++          const uint16_t i1 = static_cast<uint16_t>(seen);
++          seen = (seen + static_cast<int32_t>(readS16LE(p + off + 4))) & mask;
++          const uint16_t i2 = static_cast<uint16_t>(seen);
++          out.faces.push_back({i0, i1, i2});
++        }
++      }
++      else
++      {
++        return false;
++      }
++    }
++  }
++
++  // FaceGroups: chunk 0 is header, chunks 1..N are 6 fields each
++  if (s_fg->count < 2)
++    return false;
++  if (s_fg->kind == 1)
++  {
++    for (uint32_t r = s_fg->first + 1; r < s_fg->first + s_fg->count; ++r)
++    {
++      if (chunk_sizes[r] < 6)
++        continue;
++      const uint8_t *p = data + chunk_offs[r];
++      out.groups.push_back({p[0], p[1], p[2], p[3], p[4]});
++    }
++  }
++  else if (s_fg->kind == 257 || s_fg->kind == 258)
++  {
++    const uint32_t mask = (s_fg->kind == 257) ? 0xFFu : 0xFFFFu;
++    uint32_t acc = static_cast<uint32_t>(out.faces.size()) & mask;
++    for (uint32_t r = s_fg->first + 1; r < s_fg->first + s_fg->count; ++r)
++    {
++      const uint8_t *p = data + chunk_offs[r];
++      const uint32_t sz = chunk_sizes[r];
++      if (s_fg->kind == 257 && sz >= 6)
++      {
++        uint32_t v[6];
++        for (int k = 0; k < 6; ++k)
++        {
++          acc = (acc + static_cast<int32_t>(static_cast<int8_t>(p[k]))) & mask;
++          v[k] = acc;
++        }
++        out.groups.push_back({v[0], v[1], v[2], v[3], v[4]});
++      }
++      else if (s_fg->kind == 258 && sz >= 12)
++      {
++        uint32_t v[6];
++        for (int k = 0; k < 6; ++k)
++        {
++          acc = (acc + static_cast<int32_t>(readS16LE(p + k * 2))) & mask;
++          v[k] = acc;
++        }
++        out.groups.push_back({v[0], v[1], v[2], v[3], v[4]});
++      }
++    }
++  }
++  else
++  {
++    return false;
++  }
++
++  return !out.groups.empty() && !out.faces.empty();
++}
++
++bool parseTextMsh(const char *data, size_t size, MshData &out)
++{
++  // Fallback for plain-text modded .msh files ([Materials], [MaterialMapping], [FaceGroups], [Faces])
++  std::istringstream iss(std::string(data, size));
++  std::string line, sec;
++  bool skipped_fg_hdr = false;
++  while (std::getline(iss, line))
++  {
++    line = trimCopy(line);
++    if (line.empty() || line[0] == ';' || (line.size() >= 2 && line[0] == '/' && line[1] == '/'))
++      continue;
++    if (line.front() == '[' && line.back() == ']')
++    {
++      sec = line.substr(1, line.size() - 2);
++      if (sec == "FaceGroups")
++        skipped_fg_hdr = false;
++      continue;
++    }
++    if (sec == "Materials")
++    {
++      out.materials.push_back(line);
++    }
++    else if (sec == "MaterialMapping")
++    {
++      float u = 0.0f, v = 0.0f;
++      if (std::sscanf(line.c_str(), "%f %f", &u, &v) == 2)
++        out.uvs.push_back({u, v});
++    }
++    else if (sec == "Faces")
++    {
++      int a = 0, b = 0, c = 0;
++      if (std::sscanf(line.c_str(), "%d %d %d", &a, &b, &c) == 3)
++        out.faces.push_back({static_cast<uint16_t>(a), static_cast<uint16_t>(b), static_cast<uint16_t>(c)});
++    }
++    else if (sec == "FaceGroups")
++    {
++      if (!skipped_fg_hdr)
++      {
++        skipped_fg_hdr = true;
++        continue;
++      }
++      int m = 0, sv = 0, nv = 0, ff = 0, nf = 0;
++      if (std::sscanf(line.c_str(), "%d %d %d %d %d", &m, &sv, &nv, &ff, &nf) == 5 &&
++          m >= 0 && sv >= 0 && nv >= 0 && ff >= 0 && nf >= 0)
++      {
++        out.groups.push_back({
++          static_cast<uint32_t>(m), static_cast<uint32_t>(sv),
++          static_cast<uint32_t>(nv), static_cast<uint32_t>(ff),
++          static_cast<uint32_t>(nf)
++        });
++      }
++    }
++  }
++  return !out.uvs.empty() && !out.faces.empty() && !out.groups.empty();
++}
++
++void writeMaterialPixel(uint8_t *rgba, size_t idx, MaterialClass mat)
++{
++  uint8_t *p = rgba + idx * 4;
++  p[0] = (mat == MaterialClass::BareMetal) ? 255 : 0;
++  p[1] = (mat == MaterialClass::PaintedMetal) ? 255 : 0;
++  p[2] = (mat == MaterialClass::Wood) ? 255 : 0;
++  p[3] = (mat == MaterialClass::Fabric) ? 255 : 0;
++}
++
++void rasterizeTriangleTile(float u0, float v0, float u1, float v1, float u2, float v2,
++                           MaterialClass mat, uint8_t priority,
++                           uint8_t *rgba, uint8_t *written_prio)
++{
++  const float x0 = u0 * MASK_SIZE;
++  const float y0 = v0 * MASK_SIZE;
++  const float x1 = u1 * MASK_SIZE;
++  const float y1 = v1 * MASK_SIZE;
++  const float x2 = u2 * MASK_SIZE;
++  const float y2 = v2 * MASK_SIZE;
++
++  const float denom = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
++  if (std::fabs(denom) < 1e-4f)
++    return;
++  const float inv = 1.0f / denom;
++
++  const int minx = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
++  const int maxx = std::min(MASK_SIZE - 1, static_cast<int>(std::floor(std::max({x0, x1, x2}))));
++  const int miny = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
++  const int maxy = std::min(MASK_SIZE - 1, static_cast<int>(std::floor(std::max({y0, y1, y2}))));
++  if (minx > maxx || miny > maxy)
++    return;
++
++  for (int y = miny; y <= maxy; ++y)
++  {
++    const float py = static_cast<float>(y) + 0.5f;
++    for (int x = minx; x <= maxx; ++x)
++    {
++      const float px = static_cast<float>(x) + 0.5f;
++      const float w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv;
++      const float w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv;
++      const float w2 = 1.0f - w0 - w1;
++      if (w0 >= -0.002f && w1 >= -0.002f && w2 >= -0.002f)
++      {
++        const size_t idx = static_cast<size_t>(y) * MASK_SIZE + static_cast<size_t>(x);
++        if (priority >= written_prio[idx])
++        {
++          writeMaterialPixel(rgba, idx, mat);
++          written_prio[idx] = priority;
++        }
++      }
++    }
++  }
++}
++
++void rasterizeTriangleUV(float u0, float v0, float u1, float v1, float u2, float v2,
++                       MaterialClass mat, uint8_t priority,
++                       uint8_t *rgba, uint8_t *written_prio)
++{
++  // Skip collapsed flat-color swatch triangles often embedded at UV corners.
++  const float area2 = std::fabs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0));
++  if (area2 < 1e-6f)
++    return;
++
++  const float cu = (u0 + u1 + u2) * (1.0f / 3.0f);
++  const float cv = (v0 + v1 + v2) * (1.0f / 3.0f);
++  const float su = -std::floor(cu);
++  const float sv = -std::floor(cv);
++  u0 += su; u1 += su; u2 += su;
++  v0 += sv; v1 += sv; v2 += sv;
++
++  rasterizeTriangleTile(u0, v0, u1, v1, u2, v2, mat, priority, rgba, written_prio);
++
++  // If triangle straddles UV wrap boundary 0 or 1, rasterize wrapped tile neighbor too.
++  const float min_u = std::min({u0, u1, u2});
++  const float max_u = std::max({u0, u1, u2});
++  const float min_v = std::min({v0, v1, v2});
++  const float max_v = std::max({v0, v1, v2});
++  if (min_u < 0.0f)
++    rasterizeTriangleTile(u0 + 1.0f, v0, u1 + 1.0f, v1, u2 + 1.0f, v2, mat, priority, rgba, written_prio);
++  if (max_u > 1.0f)
++    rasterizeTriangleTile(u0 - 1.0f, v0, u1 - 1.0f, v1, u2 - 1.0f, v2, mat, priority, rgba, written_prio);
++  if (min_v < 0.0f)
++    rasterizeTriangleTile(u0, v0 + 1.0f, u1, v1 + 1.0f, u2, v2 + 1.0f, mat, priority, rgba, written_prio);
++  if (max_v > 1.0f)
++    rasterizeTriangleTile(u0, v0 - 1.0f, u1, v1 - 1.0f, u2, v2 - 1.0f, mat, priority, rgba, written_prio);
++}
++
++void dilateMask1px(std::vector<uint8_t> &rgba, const std::vector<uint8_t> &written_prio)
++{
++  std::vector<uint8_t> src = rgba;
++  static constexpr int kDx[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
++  static constexpr int kDy[8] = {0, 0, -1, 1, -1, -1, 1, 1};
++  for (int y = 0; y < MASK_SIZE; ++y)
++  {
++    for (int x = 0; x < MASK_SIZE; ++x)
++    {
++      const size_t idx = static_cast<size_t>(y) * MASK_SIZE + static_cast<size_t>(x);
++      if (written_prio[idx] != 0)
++        continue;
++      uint8_t best_prio = 0;
++      size_t best_idx = 0;
++      for (int k = 0; k < 8; ++k)
++      {
++        const int nx = x + kDx[k];
++        const int ny = y + kDy[k];
++        if (nx < 0 || nx >= MASK_SIZE || ny < 0 || ny >= MASK_SIZE)
++          continue;
++        const size_t nidx = static_cast<size_t>(ny) * MASK_SIZE + static_cast<size_t>(nx);
++        if (written_prio[nidx] > best_prio)
++        {
++          best_prio = written_prio[nidx];
++          best_idx = nidx;
++        }
++      }
++      if (best_prio > 0)
++        std::memcpy(&rgba[idx * 4], &src[best_idx * 4], 4);
++    }
++  }
++}
++
++void resolveChunkMaterial(const FamilyRule &family, const std::string &chunk_name,
++                          MaterialClass &out_mat, uint8_t &out_priority)
++{
++  out_mat = family.default_material;
++  out_priority = 1;
++  int best_spec = -1;
++  for (const auto &rule : family.chunks)
++  {
++    if (matchWildcardCI(rule.pattern.c_str(), chunk_name.c_str()))
++    {
++      if (rule.specificity > best_spec ||
++          (rule.specificity == best_spec && rule.priority >= out_priority))
++      {
++        best_spec = rule.specificity;
++        out_mat = rule.material;
++        out_priority = static_cast<uint8_t>(rule.priority);
++      }
++    }
++  }
++}
++
++#ifndef IL2GE_MASK_NO_SFS
++std::vector<FamilyRule> loadConfigFromDisk()
++{
++  // Like the shader loader, resolve data from the game directory, even behind a proxy.
++  for (const char *path : {IL2GE_DATA_DIR "/pbr_aircraft_materials.ini", "pbr_aircraft_materials.ini"})
++  {
++    std::ifstream ifs(path);
++    if (!ifs.is_open())
++      continue;
++    std::ostringstream oss;
++    oss << ifs.rdbuf();
++    auto rules = parseConfigText(oss.str());
++    LOG_INFO << "[PBR] Loaded " << rules.size()
++             << " aircraft material family rules from " << path << std::endl;
++    return rules;
++  }
++
++  LOG_INFO << "[PBR] pbr_aircraft_materials.ini not found; using adaptive metal fallback." << std::endl;
++  return parseConfigText("[Family:*]\ndefault = metal\n");
++}
++#endif
++
++} // namespace
++
++std::vector<FamilyRule> parseConfigText(const std::string &ini_text)
++{
++  std::vector<FamilyRule> rules;
++  FamilyRule *current = nullptr;
++
++  std::istringstream iss(ini_text);
++  std::string raw_line;
++  while (std::getline(iss, raw_line))
++  {
++    // Strip inline comments starting with ';' or '#'
++    const size_t semi = raw_line.find(';');
++    if (semi != std::string::npos)
++      raw_line.resize(semi);
++    const size_t hash = raw_line.find('#');
++    if (hash != std::string::npos)
++      raw_line.resize(hash);
++
++    const std::string line = trimCopy(raw_line);
++    if (line.empty())
++      continue;
++
++    if (line.front() == '[' && line.back() == ']')
++    {
++      std::string sec = trimCopy(line.substr(1, line.size() - 2));
++      const std::string sec_lower = toLowerAscii(sec);
++      if (sec_lower.compare(0, 7, "family:") == 0)
++        sec = trimCopy(sec.substr(7));
++      if (!sec.empty())
++      {
++        rules.push_back(FamilyRule{sec, patternSpecificity(sec), MaterialClass::PaintedMetal, {}});
++        current = &rules.back();
++      }
++      else
++      {
++        current = nullptr;
++      }
++      continue;
++    }
++
++    if (!current)
++      continue;
++
++    const size_t eq = line.find('=');
++    if (eq == std::string::npos)
++      continue;
++    const std::string key = trimCopy(line.substr(0, eq));
++    const std::string val = trimCopy(line.substr(eq + 1));
++    MaterialClass mat = MaterialClass::PaintedMetal;
++    if (!parseMaterialClass(val, mat))
++      continue;
++
++    if (toLowerAscii(key) == "default")
++    {
++      current->default_material = mat;
++    }
++    else
++    {
++      current->chunks.push_back(ChunkRule{
++        key, mat, patternSpecificity(key), chunkPatternPriority(key)
++      });
++    }
++  }
++  return rules;
++}
++
++const std::vector<FamilyRule> &getLoadedConfig()
++{
++#ifndef IL2GE_MASK_NO_SFS
++  static std::vector<FamilyRule> cached = loadConfigFromDisk();
++  return cached;
++#else
++  static std::vector<FamilyRule> empty;
++  return empty;
++#endif
++}
++
++std::string extractPlaneName(const std::string &him_path)
++{
++  const std::string norm = normalizeSlashes(him_path);
++  const std::string low = toLowerAscii(norm);
++  const size_t pos = low.find("3do/plane/");
++  if (pos == std::string::npos)
++    return {};
++  const size_t start = pos + 10;
++  const size_t end = norm.find('/', start);
++  if (end == std::string::npos)
++    return norm.substr(start);
++  return norm.substr(start, end - start);
++}
++
++const FamilyRule *matchFamilyRule(const std::vector<FamilyRule> &rules,
++                                  const std::string &plane_name)
++{
++  if (plane_name.empty())
++    return nullptr;
++  const FamilyRule *best = nullptr;
++  for (const auto &rule : rules)
++  {
++    if (matchWildcardCI(rule.pattern.c_str(), plane_name.c_str()))
++    {
++      if (!best || rule.specificity > best->specificity)
++        best = &rule;
++    }
++  }
++  return best;
++}
++
++bool buildAircraftMaskFromReader(const std::string &him_path,
++                                 const std::vector<FamilyRule> &rules,
++                                 const FileReaderFn &reader,
++                                 std::vector<uint8_t> &out_rgba)
++{
++  const std::string plane_name = extractPlaneName(him_path);
++  const FamilyRule *family = matchFamilyRule(rules, plane_name);
++  if (!family)
++    return false;
++
++  // Fill all pixels with the family default, including gaps between UV islands.
++  out_rgba.resize(static_cast<size_t>(MASK_SIZE) * MASK_SIZE * 4);
++  for (size_t i = 0; i < static_cast<size_t>(MASK_SIZE) * MASK_SIZE; ++i)
++    writeMaterialPixel(out_rgba.data(), i, family->default_material);
++
++  if (family->chunks.empty())
++    return true;
++
++  std::vector<char> him_bytes;
++  if (!reader(him_path, him_bytes) || him_bytes.empty())
++    return true; // Uniform family default mask is still valid
++
++  const std::string norm_him = normalizeSlashes(him_path);
++  const size_t slash = norm_him.rfind('/');
++  const std::string him_dir = (slash != std::string::npos) ? norm_him.substr(0, slash) : "";
++
++  auto chunks = parseHierHim(std::string(him_bytes.data(), him_bytes.size()), him_dir);
++  std::vector<uint8_t> written_prio(static_cast<size_t>(MASK_SIZE) * MASK_SIZE, 0);
++
++  struct ResolvedChunk
++  {
++    HierChunkEntry entry;
++    MaterialClass mat;
++    uint8_t prio;
++  };
++  std::vector<ResolvedChunk> resolved;
++  resolved.reserve(chunks.size());
++  for (const auto &c : chunks)
++  {
++    MaterialClass mat = family->default_material;
++    uint8_t prio = 1;
++    resolveChunkMaterial(*family, c.name, mat, prio);
++    resolved.push_back({c, mat, prio});
++  }
++
++  // Draw base airframe (1) first, cowl/engine (2) second, movable controls (3) last.
++  std::stable_sort(resolved.begin(), resolved.end(),
++                   [](const ResolvedChunk &a, const ResolvedChunk &b)
++                   { return a.prio < b.prio; });
++
++  std::vector<char> msh_bytes;
++  for (const auto &rc : resolved)
++  {
++    msh_bytes.clear();
++    if (!reader(rc.entry.mesh_path, msh_bytes) || msh_bytes.size() < 28)
++      continue;
++
++    MshData msh;
++    const uint8_t *raw = reinterpret_cast<const uint8_t *>(msh_bytes.data());
++    const bool parsed = (readU32LE(raw) == 0x00534201u)
++                          ? parseBinaryMsh(raw, msh_bytes.size(), msh)
++                          : parseTextMsh(msh_bytes.data(), msh_bytes.size(), msh);
++    if (!parsed)
++      continue;
++
++    for (const auto &grp : msh.groups)
++    {
++      if (grp.material >= msh.materials.size() || !isExteriorSkinMaterial(msh.materials[grp.material]))
++        continue;
++      if (grp.first_face > msh.faces.size() || grp.face_count > msh.faces.size() - grp.first_face)
++        continue;
++
++      for (uint32_t fi = 0; fi < grp.face_count; ++fi)
++      {
++        const MshData::Tri &tri = msh.faces[grp.first_face + fi];
++        const uint32_t idx0 = grp.first_vertex + tri.a;
++        const uint32_t idx1 = grp.first_vertex + tri.b;
++        const uint32_t idx2 = grp.first_vertex + tri.c;
++        if (tri.a >= grp.vertex_count || tri.b >= grp.vertex_count || tri.c >= grp.vertex_count ||
++            idx0 >= msh.uvs.size() || idx1 >= msh.uvs.size() || idx2 >= msh.uvs.size())
++          continue;
++
++        const auto &uv0 = msh.uvs[idx0];
++        const auto &uv1 = msh.uvs[idx1];
++        const auto &uv2 = msh.uvs[idx2];
++        rasterizeTriangleUV(uv0.u, uv0.v, uv1.u, uv1.v, uv2.u, uv2.v,
++                            rc.mat, rc.prio, out_rgba.data(), written_prio.data());
++      }
++    }
++  }
++
++  dilateMask1px(out_rgba, written_prio);
++  return true;
++}
++
++const std::vector<uint8_t> *getOrBuildAircraftMaskSFS(const std::string &him_path)
++{
++#ifndef IL2GE_MASK_NO_SFS
++  if (him_path.empty())
++    return nullptr;
++
++  const std::string key = toLowerAscii(normalizeSlashes(him_path));
++  static std::mutex g_cache_mutex;
++  static std::unordered_map<std::string, std::vector<uint8_t>> g_cache;
++
++  {
++    std::lock_guard<std::mutex> lock(g_cache_mutex);
++    auto it = g_cache.find(key);
++    if (it != g_cache.end())
++      return it->second.empty() ? nullptr : &it->second;
++  }
++
++  const auto &rules = getLoadedConfig();
++  const std::string plane = extractPlaneName(him_path);
++  const auto *family = matchFamilyRule(rules, plane);
++  // Painted-metal-only entries already use the renderer's default response.
++  if (!family || (family->default_material == MaterialClass::PaintedMetal &&
++      std::all_of(family->chunks.begin(), family->chunks.end(), [](const ChunkRule &rule) {
++        return rule.material == MaterialClass::PaintedMetal;
++      })))
++    return nullptr;
++  auto reader = [](const std::string &path, std::vector<char> &out) -> bool
++  {
++    return sfs::readFile(path, out);
++  };
++
++  std::vector<uint8_t> built;
++  const bool ok = buildAircraftMaskFromReader(him_path, rules, reader, built);
++  if (ok)
++  {
++    LOG_INFO << "[PBR] Baked UV material mask for '" << plane << "' (rule: '"
++             << family->pattern << "')" << std::endl;
++  }
++
++  std::lock_guard<std::mutex> lock(g_cache_mutex);
++  auto [it, inserted] = g_cache.emplace(key, ok ? std::move(built) : std::vector<uint8_t>{});
++  return it->second.empty() ? nullptr : &it->second;
++#else
++  (void)him_path;
++  return nullptr;
++#endif
++}
++
++} // namespace il2ge::pbr_mask
+diff --git a/core_wrapper/core/aircraft_material_mask.h b/core_wrapper/core/aircraft_material_mask.h
+new file mode 100644
+index 0000000..b10fe86
+--- /dev/null
++++ b/core_wrapper/core/aircraft_material_mask.h
+@@ -0,0 +1,72 @@
++/**
++ *    IL-2 Graphics Extender — Metallic Aircraft PBR Mod
++ *    Automatic per-aircraft UV material mask generator from SFS hier.him + .msh.
++ */
++
++#ifndef IL2GE_AIRCRAFT_MATERIAL_MASK_H
++#define IL2GE_AIRCRAFT_MATERIAL_MASK_H
++
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace il2ge::pbr_mask
++{
++
++constexpr int MASK_SIZE = 256;
++
++enum class MaterialClass : uint8_t
++{
++  BareMetal = 0,     // RGBA channel R = 255
++  PaintedMetal = 1,  // RGBA channel G = 255
++  Wood = 2,          // RGBA channel B = 255
++  Fabric = 3,        // RGBA channel A = 255
++  SatinMetal         // Implied weight: 1 - sum(RGBA)
++};
++
++struct ChunkRule
++{
++  std::string pattern;
++  MaterialClass material = MaterialClass::PaintedMetal;
++  int specificity = 0;
++  int priority = 1; // 1=airframe base/wings, 2=cowl/engine, 3=movable controls/flaps
++};
++
++struct FamilyRule
++{
++  std::string pattern;
++  int specificity = 0;
++  MaterialClass default_material = MaterialClass::PaintedMetal;
++  std::vector<ChunkRule> chunks;
++};
++
++using FileReaderFn = std::function<bool(const std::string &path, std::vector<char> &out)>;
++
++/// Parse `pbr_aircraft_materials.ini` text into ordered family rules.
++std::vector<FamilyRule> parseConfigText(const std::string &ini_text);
++
++/// Load and cache the INI config file next to il2ge (`il2ge/pbr_aircraft_materials.ini`).
++const std::vector<FamilyRule> &getLoadedConfig();
++
++/// Extract plane folder name (e.g. "Yak-1B(Multi1)") from a hier.him path.
++std::string extractPlaneName(const std::string &him_path);
++
++/// Select the most specific matching family rule for `plane_name`.
++const FamilyRule *matchFamilyRule(const std::vector<FamilyRule> &rules,
++                                  const std::string &plane_name);
++
++/// Build (or return cached) 256x256 RGBA8 weight mask for `him_path` using `reader`.
++/// R=BareMetal, G=PaintedMetal, B=Wood, A=Fabric; zero RGBA encodes SatinMetal.
++bool buildAircraftMaskFromReader(const std::string &him_path,
++                                 const std::vector<FamilyRule> &rules,
++                                 const FileReaderFn &reader,
++                                 std::vector<uint8_t> &out_rgba);
++
++/// Runtime entry point backed by SFS + cached mask map. Thread-safe.
++/// Returns nullptr if `him_path` is empty or cannot be resolved.
++const std::vector<uint8_t> *getOrBuildAircraftMaskSFS(const std::string &him_path);
++
++} // namespace il2ge::pbr_mask
++
++#endif // IL2GE_AIRCRAFT_MATERIAL_MASK_H
+diff --git a/core_wrapper/gl_wrapper/arb_program.cpp b/core_wrapper/gl_wrapper/arb_program.cpp
+index ccc8e60..1d668eb 100644
+--- a/core_wrapper/gl_wrapper/arb_program.cpp
++++ b/core_wrapper/gl_wrapper/arb_program.cpp
+@@ -237,7 +237,9 @@ GlslProgram::GlslProgram(const string &vertex_shader_,
+   //
+   program->setUniformi("sampler_terrain_normal_map",
+                        core_gl_wrapper::texture_state::TEXUNIT_TERRAIN_NORMAL_MAP);
+-  // program->setUniformi("sampler_shadow_color", core_gl_wrapper::TEXUNIT_SHADOW_COLOR);
++  program->setUniformi("sampler_shadow_color", core_gl_wrapper::texture_state::TEXUNIT_SHADOW_COLOR);
++  program->setUniformi("pbr_part_mask", core_gl_wrapper::texture_state::TEXUNIT_AIRCRAFT_PBR_MASK);
++  program->setUniformi("pbr_surface_mode", 0);
+   // assert(0);
+ 
+   //FIXME should be shader parameter
+diff --git a/core_wrapper/gl_wrapper/gl_wrapper_main.cpp b/core_wrapper/gl_wrapper/gl_wrapper_main.cpp
+index 8e74cc5..2d80e35 100644
+--- a/core_wrapper/gl_wrapper/gl_wrapper_main.cpp
++++ b/core_wrapper/gl_wrapper/gl_wrapper_main.cpp
+@@ -20,6 +20,8 @@
+ #include "gl_wrapper_private.h"
+ #include "misc.h"
+ #include "core.h"
++#include "../core/aircraft_material_mask.h"
++#include "../jni_wrapper/aircraft_pbr_context.h"
+ #include <core/overlay.h>
+ #include <configuration.h>
+ #include <wgl_wrapper.h>
+@@ -43,6 +45,9 @@
+ #include <glm/gtc/type_ptr.hpp>
+ #include <glm/gtc/matrix_inverse.hpp>
+ #include <GL/gl.h>
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ #include <render_util/gl_binding/gl_functions.h>
+ 
+@@ -1151,7 +1156,7 @@ Context::Context() : impl(make_unique<Context::Impl>()) {}
+ Context::~Context() {}
+ 
+ 
+-Context::Impl::Impl()
++Context::Impl::Impl() : m_aircraft_pbr_enabled(il2ge::core_common::getConfig().enable_aircraft_pbr)
+ {
+   render_util::StateModifier::init();
+ 
+@@ -1201,9 +1206,25 @@ void Context::Impl::onRenderPhaseChanged(const core::Il2RenderState &new_state)
+   switch (new_state.render_phase)
+   {
+     case core::IL2_PrePreRenders:
++    {
+       clearStats();
+       m_frame_nr++;
++#ifdef _WIN32
++      const bool home_down = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
++      if (home_down && !m_pbr_home_key_was_down)
++      {
++        DWORD foreground_pid = 0;
++        GetWindowThreadProcessId(GetForegroundWindow(), &foreground_pid);
++        if (foreground_pid == GetCurrentProcessId())
++        {
++          m_aircraft_pbr_enabled = !m_aircraft_pbr_enabled;
++          LOG_INFO << "Aircraft PBR: " << (m_aircraft_pbr_enabled ? "ON" : "OFF (Stock)");
++        }
++      }
++      m_pbr_home_key_was_down = home_down;
++#endif
+       break;
++    }
+     case core::IL2_Landscape0_il2ge:
+       {
+         //FIXME
+@@ -1361,10 +1382,77 @@ void Context::Impl::onObjectDraw(GeometryType geometry)
+   }
+ 
+   updateARBProgram();
++  updateAircraftPbr(geometry);
+   updateFrameBufferBinding(geometry);
+ }
+ 
+ 
++unsigned int Context::Impl::getOrCreateAircraftMaskTexture(const std::string *model_path)
++{
++  if (!model_path)
++    return 0;
++
++  auto [entry, inserted] = m_aircraft_mask_textures.try_emplace(model_path, 0);
++  if (!inserted)
++    return entry->second;
++
++  const auto *rgba = il2ge::pbr_mask::getOrBuildAircraftMaskSFS(*model_path);
++  constexpr int size = il2ge::pbr_mask::MASK_SIZE;
++  if (!rgba || rgba->size() != size * size * 4)
++    return 0;
++
++  GLuint texture = 0;
++  gl::GenTextures(1, &texture);
++  if (!texture)
++    return 0;
++
++  GLint previous_active = GL_TEXTURE0;
++  gl::GetIntegerv(GL_ACTIVE_TEXTURE, &previous_active);
++  gl::ActiveTexture(GL_TEXTURE0 + texture_state::TEXUNIT_AIRCRAFT_PBR_MASK);
++  gl::BindTexture(GL_TEXTURE_2D, texture);
++  gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++  gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++  gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++  gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++  gl::TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba->data());
++  gl::ActiveTexture(previous_active);
++  entry->second = texture;
++  return texture;
++}
++
++
++void Context::Impl::updateAircraftPbr(GeometryType geometry)
++{
++  if (!current_arb_program || active_shader != current_arb_program)
++    return;
++
++  const int location = gl::GetUniformLocation(current_arb_program->getId(), "pbr_surface_mode");
++  if (location < 0)
++    return;
++
++  enum SurfaceMode { STOCK, AIRFRAME, MARKING_PAINT, MASKED_AIRFRAME };
++  SurfaceMode material = STOCK;
++  if (m_aircraft_pbr_enabled && geometry == GeometryType::OTHER &&
++      getRenderState().render_phase != core::IL2_Cockpit && jni_wrapper::isAircraftExteriorMeshActive())
++  {
++    // Stock Overlay marks use alpha testing and tfDepthOffset, including blended marks.
++    if (gl::IsEnabled(GL_POLYGON_OFFSET_FILL) && gl::IsEnabled(GL_ALPHA_TEST))
++      material = MARKING_PAINT;
++    else if (!gl::IsEnabled(GL_BLEND))
++    {
++      const auto texture = getOrCreateAircraftMaskTexture(jni_wrapper::getActiveAircraftModelPath());
++      material = texture ? MASKED_AIRFRAME : AIRFRAME;
++      if (texture && texture != m_bound_aircraft_mask)
++      {
++        texture_state::TextureState::bindCustomTextureUnit(texture_state::TEXUNIT_AIRCRAFT_PBR_MASK, texture);
++        m_bound_aircraft_mask = texture;
++      }
++    }
++  }
++  current_arb_program->setUniform<int>(location, material);
++}
++
++
+ void Context::Impl::updateARBProgram()
+ {
+   getARBProgramContext()->update();
+diff --git a/core_wrapper/gl_wrapper/gl_wrapper_private.h b/core_wrapper/gl_wrapper/gl_wrapper_private.h
+index 9c08ef0..4206b16 100644
+--- a/core_wrapper/gl_wrapper/gl_wrapper_private.h
++++ b/core_wrapper/gl_wrapper/gl_wrapper_private.h
+@@ -28,6 +28,7 @@
+ 
+ #include <string>
+ #include <chrono>
++#include <unordered_map>
+ 
+ 
+ namespace core_gl_wrapper
+@@ -77,6 +78,7 @@ namespace core_gl_wrapper
+     {
+       TEXUNIT_TERRAIN_NORMAL_MAP = CUSTOM_UNITS_BEGIN,
+       TEXUNIT_SHADOW_COLOR,
++      TEXUNIT_AIRCRAFT_PBR_MASK,
+       CUSTOM_UNITS_END
+     };
+ 
+@@ -352,6 +354,12 @@ namespace core_gl_wrapper
+     }
+ 
+     void onObjectDraw(GeometryType);
++    void updateAircraftPbr(GeometryType);
++    unsigned int getOrCreateAircraftMaskTexture(const std::string *model_path);
++    bool m_aircraft_pbr_enabled;
++    bool m_pbr_home_key_was_down = false;
++    unsigned int m_bound_aircraft_mask = 0;
++    std::unordered_map<const std::string *, unsigned int> m_aircraft_mask_textures;
+ 
+     void updateFrameBufferBinding(GeometryType);
+     bool isFrameBufferBound() { return is_framebuffer_bound; }
+diff --git a/core_wrapper/jni_wrapper/aircraft_pbr_context.h b/core_wrapper/jni_wrapper/aircraft_pbr_context.h
+new file mode 100644
+index 0000000..40e5314
+--- /dev/null
++++ b/core_wrapper/jni_wrapper/aircraft_pbr_context.h
+@@ -0,0 +1,18 @@
++#ifndef IL2GE_AIRCRAFT_PBR_CONTEXT_H
++#define IL2GE_AIRCRAFT_PBR_CONTEXT_H
++
++#include <string>
++
++namespace jni_wrapper
++{
++  // True only while an exterior aircraft HierMesh ("3do/plane/", non-cockpit)
++  // is executing its main Render() call (false during shadow draws and all
++  // other world objects).
++  bool isAircraftExteriorMeshActive();
++
++  // Canonical pointer to the active aircraft's hier.him path while
++  // isAircraftExteriorMeshActive() is true, or nullptr otherwise.
++  const std::string *getActiveAircraftModelPath();
++}
++
++#endif
+diff --git a/core_wrapper/jni_wrapper/wrap_il2.engine.HierMesh.cpp b/core_wrapper/jni_wrapper/wrap_il2.engine.HierMesh.cpp
+new file mode 100644
+index 0000000..a4f0de1
+--- /dev/null
++++ b/core_wrapper/jni_wrapper/wrap_il2.engine.HierMesh.cpp
+@@ -0,0 +1,180 @@
++/**
++ *    IL-2 Graphics Extender — Metallic Aircraft PBR Mod
++ *    Universal exterior aircraft HierMesh tracker (zero per-aircraft hardcoding).
++ */
++
++#include "jni_wrapper.h"
++#include "meta_class_registrators.h"
++#include "aircraft_pbr_context.h"
++
++#include <algorithm>
++#include <cctype>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++
++using namespace jni_wrapper;
++
++namespace
++{
++
++#include <_generated/jni_wrapper/il2.engine.HierMesh_definitions>
++
++Interface import;
++std::mutex g_models_mutex;
++// std::unordered_set guarantees pointer/reference stability across insertions/rehashes.
++std::unordered_set<std::string> g_model_path_pool;
++std::unordered_map<jint, const std::string *> g_aircraft_handles;
++thread_local const std::string *g_active_aircraft_model_path = nullptr;
++
++std::string normalizeModelPath(const std::string &path)
++{
++  std::string out = path;
++  for (char &c : out)
++  {
++    if (c == '\\')
++      c = '/';
++  }
++  return out;
++}
++
++bool isAircraftExteriorModelPath(const std::string &path)
++{
++  std::string lower = path;
++  std::transform(lower.begin(), lower.end(), lower.begin(),
++                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++  if (lower.find("3do/plane/") == std::string::npos)
++    return false;
++  if (lower.find("cockpit") != std::string::npos)
++    return false;
++  return true;
++}
++
++const std::string *internAircraftPathLocked(const std::string &norm_path)
++{
++  auto [it, inserted] = g_model_path_pool.insert(norm_path);
++  return &(*it);
++}
++
++const std::string *getHandleAircraftPath(jint handle)
++{
++  std::lock_guard<std::mutex> lock(g_models_mutex);
++  auto it = g_aircraft_handles.find(handle);
++  return (it != g_aircraft_handles.end()) ? it->second : nullptr;
++}
++
++struct ScopePath
++{
++  const std::string *prev;
++  explicit ScopePath(const std::string *next) : prev(g_active_aircraft_model_path)
++  {
++    g_active_aircraft_model_path = next;
++  }
++  ~ScopePath()
++  {
++    g_active_aircraft_model_path = prev;
++  }
++};
++
++jint JNICALL Load(JNIEnv *env, jobject obj, jstring path)
++{
++  std::string model_path;
++  if (path)
++  {
++    const char *chars = env->GetStringUTFChars(path, nullptr);
++    if (chars)
++    {
++      model_path = chars;
++      env->ReleaseStringUTFChars(path, chars);
++    }
++  }
++
++  jint handle = import.Load(env, obj, path);
++  if (handle)
++  {
++    const std::string norm = normalizeModelPath(model_path);
++    const bool is_aircraft = !norm.empty() && isAircraftExteriorModelPath(norm);
++    std::lock_guard<std::mutex> lock(g_models_mutex);
++    g_aircraft_handles[handle] = is_aircraft ? internAircraftPathLocked(norm) : nullptr;
++  }
++  return handle;
++}
++
++jint JNICALL LoadSubtree(JNIEnv *env, jobject obj, jint parent)
++{
++  jint handle = import.LoadSubtree(env, obj, parent);
++  if (handle)
++  {
++    std::lock_guard<std::mutex> lock(g_models_mutex);
++    auto it = g_aircraft_handles.find(parent);
++    g_aircraft_handles[handle] = (it != g_aircraft_handles.end()) ? it->second : nullptr;
++  }
++  return handle;
++}
++
++jint JNICALL LoadSubtreeLoc(JNIEnv *env, jobject obj, jint parent, jdoubleArray loc)
++{
++  jint handle = import.LoadSubtreeLoc(env, obj, parent, loc);
++  if (handle)
++  {
++    std::lock_guard<std::mutex> lock(g_models_mutex);
++    auto it = g_aircraft_handles.find(parent);
++    g_aircraft_handles[handle] = (it != g_aircraft_handles.end()) ? it->second : nullptr;
++  }
++  return handle;
++}
++
++void JNICALL Render(JNIEnv *env, jobject obj, jint handle)
++{
++  ScopePath guard(getHandleAircraftPath(handle));
++  import.Render(env, obj, handle);
++}
++
++void JNICALL RenderShadowProjective(JNIEnv *env, jobject obj, jint handle)
++{
++  ScopePath guard(nullptr);
++  import.RenderShadowProjective(env, obj, handle);
++}
++
++void JNICALL RenderShadowVolume(JNIEnv *env, jobject obj, jint handle)
++{
++  ScopePath guard(nullptr);
++  import.RenderShadowVolume(env, obj, handle);
++}
++
++void JNICALL RenderShadowVolumeHQ(JNIEnv *env, jobject obj, jint handle)
++{
++  ScopePath guard(nullptr);
++  import.RenderShadowVolumeHQ(env, obj, handle);
++}
++
++} // namespace
++
++void ::jni_wrapper::registrator::il2::engine::HierMesh(MetaClass &meta_class)
++{
++  meta_class.package = "com.maddox.il2.engine";
++  meta_class.name = "HierMesh";
++  meta_class.addMethod<Load_t>("Load", &::import.Load, &::Load);
++  meta_class.addMethod<LoadSubtree_t>("LoadSubtree", &::import.LoadSubtree, &::LoadSubtree);
++  meta_class.addMethod<LoadSubtreeLoc_t>("LoadSubtreeLoc", &::import.LoadSubtreeLoc, &::LoadSubtreeLoc);
++  meta_class.addMethod<Render_t>("Render", &::import.Render, &::Render);
++  meta_class.addMethod<RenderShadowProjective_t>("RenderShadowProjective", &::import.RenderShadowProjective, &::RenderShadowProjective);
++  meta_class.addMethod<RenderShadowVolume_t>("RenderShadowVolume", &::import.RenderShadowVolume, &::RenderShadowVolume);
++  meta_class.addMethod<RenderShadowVolumeHQ_t>("RenderShadowVolumeHQ", &::import.RenderShadowVolumeHQ, &::RenderShadowVolumeHQ);
++}
++
++namespace jni_wrapper
++{
++
++bool isAircraftExteriorMeshActive()
++{
++  return g_active_aircraft_model_path != nullptr;
++}
++
++const std::string *getActiveAircraftModelPath()
++{
++  return g_active_aircraft_model_path;
++}
++
++} // namespace jni_wrapper
+diff --git a/il2_core_common/configuration.h b/il2_core_common/configuration.h
+index 7f3eb9f..b0b4dfc 100644
+--- a/il2_core_common/configuration.h
++++ b/il2_core_common/configuration.h
+@@ -46,6 +46,9 @@ public:
+   Setting<bool> &enable_object_shaders = addSetting("EnableObjectShaders", true,
+                                                    "disabling this gives higher fps but looks bad");
+ 
++  Setting<bool> &enable_aircraft_pbr = addSetting("EnableAircraftPBR", true,
++                                                 "enable physically based aircraft exterior lighting");
++
+   Setting<bool> &enable_bumph_maps = addSetting("EnableBumpH", false, "enable terrain bumpmapping");
+ 
+   Setting<bool> &enable_cirrus_clouds = addSetting("EnableCirrusClouds", false,
+diff --git a/object_shaders/ObjectsL0.frag b/object_shaders/ObjectsL0.frag
+index 78f0643..dced364 100644
+--- a/object_shaders/ObjectsL0.frag
++++ b/object_shaders/ObjectsL0.frag
+@@ -7,21 +7,24 @@
+ #define ENABLE_UNLIT_OUTPUT @enable_unlit_output:0@
+ #define IS_SHADOW IS_RENDER0 && @is_stencil_test_enabled:0@
+ 
+-#include object_light_definitions.glsl
+ #include light_definitions.glsl
+ 
+ vec3 textureColorCorrection(vec3 color);
+ vec3 fogAndToneMap(vec3);
+-void fogAndToneMap(in vec3 in_color0, in vec3 in_color1,
+-                   out vec3 out_color0, out vec3 out_color1);
++vec3 fogAndToneMap(vec3 color, vec3 camera_pos, vec3 frag_pos);
+ vec3 deGamma(vec3 color);
+ 
+-layout(location = 0) out vec4 out_color0;
+ #if ENABLE_UNLIT_OUTPUT
++layout(location = 0) out vec4 out_color0;
+ layout(location = 1) out vec4 out_color1;
+ #endif
+ 
+ uniform sampler2D sampler_0;
++uniform sampler2D pbr_part_mask;
++// Matches SurfaceMode in the GL wrapper.
++uniform int pbr_surface_mode;
++#define pbr_marking_paint (pbr_surface_mode == 2)
++#define pbr_part_mask_enabled (pbr_surface_mode == 3)
+ #if ENABLE_UNLIT_OUTPUT
+ uniform sampler2D sampler_shadow_color;
+ #endif
+@@ -33,8 +36,10 @@ layout(std140) uniform local_fragment_parameters
+ 
+ uniform vec3 camera_pos;
+ uniform vec3 sun_dir;
++uniform mat4 view_to_world;
+ 
+ varying vec3 passObjectPos;
++varying vec3 passViewPos;
+ varying vec3 pass_normal;
+ varying float pass_shinyness;
+ varying vec3 pass_specular_amount;
+@@ -63,6 +68,426 @@ vec3 getSpecular(vec3 view_dir, vec3 incoming)
+ }
+ 
+ 
++const float PBR_PI = 3.14159265359;
++
++// ---------------------------------------------------------------------------
++// Standalone Metallic Aircraft PBR (Dual-Lobe Painted Duralumin + Clearcoat)
++// Zero external textures, zero per-aircraft hardcoding.
++// ---------------------------------------------------------------------------
++vec3 srgbToLinear(vec3 c)
++{
++  return pow(max(c, vec3(0.0)), vec3(2.2));
++}
++
++vec3 linearToSrgb(vec3 c)
++{
++  return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
++}
++
++vec3 paintLightToWorkingSpace(vec3 light)
++{
++#if USE_HDR
++  return max(light, vec3(0.0));
++#else
++  return srgbToLinear(max(light, vec3(0.0)));
++#endif
++}
++
++vec2 envBRDFApprox(float roughness, float ndotv)
++{
++  const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
++  const vec4 c1 = vec4( 1.0,  0.0425,  1.040, -0.040);
++  vec4 r = roughness * c0 + c1;
++  float a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
++  vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
++  return clamp(AB, 0.0, 1.0);
++}
++
++float pbrVisibilitySmithGGXCorrelated(float ndotv, float ndotl, float roughness)
++{
++  float a = roughness * roughness;
++  float a2 = a * a;
++  float gv = ndotl * sqrt(ndotv * (ndotv - ndotv * a2) + a2);
++  float gl = ndotv * sqrt(ndotl * (ndotl - ndotl * a2) + a2);
++  return 0.5 / max(gv + gl, 0.0001);
++}
++
++vec3 pbrFresnel(float cos_theta, vec3 f0)
++{
++  return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
++}
++
++float pbrDistributionGGX(float ndoth, float roughness)
++{
++  float a = roughness * roughness;
++  float a2 = a * a;
++  float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
++  return a2 / max(PBR_PI * d * d, 0.00001);
++}
++
++// Smooth, strictly monotonic highlight shoulder with 1:1 linear pass-through below knee.
++vec3 softClampTopReflection(vec3 reflected, float knee, float cap)
++{
++  float lum = max(dot(reflected, vec3(0.2126, 0.7152, 0.0722)), 0.0);
++  if (lum <= knee)
++    return reflected;
++  float headroom = max(cap - knee, 0.0001);
++  float excess = lum - knee;
++  float mapped = knee + headroom * (excess / (excess + headroom));
++  return reflected * (mapped / max(lum, 0.000001));
++}
++
++// Avoid sampling the 1-pixel solar disc inside vanilla getSkyColor() so IBL
++// captures clean atmospheric sky + Mie scattering with zero fireflies.
++vec3 safeSkyRay(vec3 dir, vec3 L)
++{
++  if (dot(dir, L) > 0.996)
++  {
++    vec3 perp = abs(L.z) < 0.9 ? cross(L, vec3(0.0, 0.0, 1.0)) : cross(L, vec3(1.0, 0.0, 0.0));
++    dir = normalize(dir + normalize(perp) * 0.09);
++  }
++  return dir;
++}
++
++vec3 samplePBRSky(vec3 R, float roughness, vec3 direct_work, vec3 L, vec3 ambient_incoming)
++{
++  vec3 ray = safeSkyRay(normalize(vec3(R.xy, max(R.z, 0.015))), L);
++  vec3 wide_ray = safeSkyRay(normalize(vec3(R.xy, max(R.z, 0.55))), L);
++#if @enable_atmosphere@
++  // The fast atmosphere draws the same sky through this fog function, without the solar disc.
++  vec3 sky = paintLightToWorkingSpace(fogAndToneMap(vec3(0.0), camera_pos, camera_pos + ray * 2000000.0));
++  vec3 wide_sky = paintLightToWorkingSpace(fogAndToneMap(vec3(0.0), camera_pos, camera_pos + wide_ray * 2000000.0));
++#else
++  vec3 sky = paintLightToWorkingSpace(ambient_incoming);
++  vec3 wide_sky = sky;
++#endif
++  vec3 result = mix(sky, wide_sky, roughness * roughness * 0.72);
++  // Soft forward-scattering solar aureole in sky reflection.
++  float r_dot_l = clamp(dot(R, L), 0.0, 1.0);
++  float halo_exp = mix(14.0, 84.0, 1.0 - roughness);
++  float halo = pow(r_dot_l, halo_exp) * mix(0.14, 0.03, roughness);
++  result += direct_work * halo;
++  return result;
++}
++
++vec3 samplePBRGroundRadiance(vec3 ambient_incoming, vec3 direct_incoming)
++{
++  vec3 ground_illum = paintLightToWorkingSpace(
++      ambient_incoming + direct_incoming * max(sun_dir.z, 0.05) * 0.55);
++  const vec3 reflectance = vec3(0.24, 0.26, 0.22);
++#if USE_HDR
++  return ground_illum * reflectance * 0.095;
++#else
++  return ground_illum * reflectance * 0.30;
++#endif
++}
++
++// Band-limited procedural panel-seam relief & subtle aluminum oil-canning
++// derived purely from sampler_0 with zero external normal maps.
++vec3 computePBRSurfaceNormal(float airframe_mask, out vec3 raw_skin_srgb,
++                             out float seam_mask, out float wear_edge,
++                             out float decal_mask, out float soot_matte,
++                             out float bright_metal)
++{
++  const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
++  vec3 N = normalize(pass_normal);
++
++  raw_skin_srgb = clamp(texture2D(sampler_0, pass_texcoord).rgb, 0.0, 1.0);
++  float lc = dot(raw_skin_srgb, lw);
++  float cmax = max(raw_skin_srgb.r, max(raw_skin_srgb.g, raw_skin_srgb.b));
++  float cmin = min(raw_skin_srgb.r, min(raw_skin_srgb.g, raw_skin_srgb.b));
++  float chroma = (cmax - cmin) / max(cmax, 0.05);
++
++  decal_mask = smoothstep(0.30, 0.58, chroma);
++  soot_matte = (1.0 - smoothstep(0.07, 0.22, lc)) * (1.0 - decal_mask);
++  bright_metal = smoothstep(0.42, 0.74, lc) * (1.0 - smoothstep(0.10, 0.26, chroma));
++
++  seam_mask = 0.0;
++  wear_edge = 0.0;
++  if (airframe_mask <= 0.001)
++    return N;
++
++  vec2 tex_size = max(vec2(textureSize(sampler_0, 0)), vec2(1.0));
++  vec2 duvdx = dFdx(pass_texcoord);
++  vec2 duvdy = dFdy(pass_texcoord);
++  vec2 duv_abs = max(abs(duvdx), abs(duvdy));
++  float texel_fp = max(duv_abs.x * tex_size.x, duv_abs.y * tex_size.y);
++  float detail_fade = (1.0 - smoothstep(1.2, 4.2, texel_fp)) * airframe_mask;
++
++  if (detail_fade <= 0.001)
++    return N;
++
++  vec2 step_uv = 1.20 / tex_size;
++  float ll = dot(texture2D(sampler_0, pass_texcoord - vec2(step_uv.x, 0.0)).rgb, lw);
++  float lr = dot(texture2D(sampler_0, pass_texcoord + vec2(step_uv.x, 0.0)).rgb, lw);
++  float ld = dot(texture2D(sampler_0, pass_texcoord - vec2(0.0, step_uv.y)).rgb, lw);
++  float lu = dot(texture2D(sampler_0, pass_texcoord + vec2(0.0, step_uv.y)).rgb, lw);
++
++  float l_avg = 0.25 * (ll + lr + ld + lu);
++  float raw_cavity = (l_avg - lc) / max(l_avg, 0.08);
++  float raw_ridge = (lc - l_avg) / max(l_avg, 0.08);
++  seam_mask = smoothstep(0.04, 0.24, raw_cavity) * detail_fade;
++  wear_edge = smoothstep(0.03, 0.18, raw_ridge) * (1.0 - smoothstep(0.16, 0.40, chroma)) *
++              smoothstep(0.18, 0.45, lc) * detail_fade;
++
++  // Camera-relative tangent frame (immune to large map-coordinate precision loss)
++  vec3 dpdx = mat3(view_to_world) * dFdx(passViewPos);
++  vec3 dpdy = mat3(view_to_world) * dFdy(passViewPos);
++  float det = duvdx.x * duvdy.y - duvdx.y * duvdy.x;
++  float uv_scale = length(duvdx) * length(duvdy);
++  if (uv_scale < 1e-12 || abs(det) < 1e-6 * uv_scale)
++    return N;
++
++  vec3 T = (dpdx * duvdy.y - dpdy * duvdx.y) / det;
++  T = T - N * dot(N, T);
++  if (dot(T, T) < 0.00001)
++    return N;
++  T = normalize(T);
++  vec3 B = normalize(cross(N, T)) * sign(det);
++
++  // Suppress micro-bump across vivid painted decals/roundels.
++  float decal_suppress = 1.0 - smoothstep(0.28, 0.56, chroma);
++  float seam_valley = clamp(raw_cavity, 0.0, 1.0);
++  float local_edge = smoothstep(0.015, 0.14, max(abs(lr - ll), abs(lu - ld)));
++  float relief_weight = mix(0.25, 1.0, smoothstep(0.03, 0.20, seam_valley)) * local_edge;
++  float gx = clamp(lr - ll, -0.22, 0.22);
++  float gy = clamp(lu - ld, -0.22, 0.22);
++  float bump_gain = 1.12 * detail_fade * decal_suppress * relief_weight;
++
++  // Subtle low-frequency aluminum sheet oil-canning between stringers.
++  vec2 sheet_phase = pass_texcoord * vec2(34.0, 26.0);
++  vec2 oil_can = vec2(
++      sin(sheet_phase.x + cos(sheet_phase.y * 0.7) * 1.1),
++      cos(sheet_phase.y - sin(sheet_phase.x * 0.8) * 1.1)
++  ) * (0.015 * detail_fade * (1.0 - smoothstep(0.05, 0.22, seam_valley)));
++
++  vec3 map_normal = normalize(vec3(vec2(-gx, -gy) * bump_gain + oil_can, 1.0));
++  return normalize(mat3(T, B, N) * map_normal);
++}
++
++void getAircraftMetallicPBR(vec3 albedo_corrected, vec3 ambient_incoming,
++                            vec3 direct_incoming, out vec3 lit, out vec3 unlit)
++{
++  const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
++
++  // Use IL-2's own material Ks (pass_specular_amount) to distinguish painted/bare
++  // metal airframe surfaces (Ks 0.30..0.50) from pilots, tires, interiors & overlays (Ks 0.06).
++  float spec_mat = length(pass_specular_amount) / 1.73205;
++  float airframe_mask = pbr_marking_paint ? 0.0 : smoothstep(0.08, 0.24, spec_mat);
++
++  // Filtered RGBA weights: bare metal, adaptive metal, wood and fabric.
++  // The remaining weight represents satin-painted metal.
++  vec4 part = pbr_part_mask_enabled && !pbr_marking_paint ?
++      texture2D(pbr_part_mask, pass_texcoord) : vec4(0.0, 1.0, 0.0, 0.0);
++  float w_bare_metal    = part.r;
++  float w_painted_metal = part.g;
++  float w_wood          = part.b;
++  float w_fabric        = part.a;
++  float w_satin_metal   = clamp(1.0 - dot(part, vec4(1.0)), 0.0, 1.0);
++  vec3 top_raw_skin;
++  float top_seam, top_wear, top_decal, top_soot, top_bright_metal;
++  vec3 N = computePBRSurfaceNormal(mix(airframe_mask, 1.0, w_satin_metal),
++      top_raw_skin, top_seam, top_wear, top_decal, top_soot, top_bright_metal);
++  float metal_class = clamp(w_bare_metal + w_painted_metal, 0.0, 1.0);
++  vec3 N_geom = normalize(pass_normal);
++  if (dot(N_geom, N) < 0.0) N_geom = -N_geom;
++  float relief_keep = mix(0.28, 1.0, clamp(metal_class + w_wood * 0.65, 0.0, 1.0)) + w_satin_metal * 0.17;
++  N = normalize(mix(N_geom, N, relief_keep));
++
++#if USE_HDR
++  vec3 albedo = clamp(albedo_corrected, 0.0, 1.0);
++#else
++  vec3 albedo = srgbToLinear(albedo_corrected);
++#endif
++
++  // Material derivation per airframe part class + texture detectors (decals/soot/seams).
++  float roughness_pm = 0.31;
++  roughness_pm = mix(roughness_pm, 0.45, top_decal * 0.70);
++  roughness_pm = mix(roughness_pm, 0.48, top_soot * 0.70);
++  roughness_pm = mix(roughness_pm, 0.17, top_bright_metal * 0.75);
++  roughness_pm = mix(roughness_pm, 0.16, top_wear * 0.70);
++  roughness_pm = clamp(roughness_pm + top_seam * 0.40, 0.13, 0.88);
++
++  float roughness_bm = clamp(mix(0.16, 0.34, top_decal * 0.60 + top_soot * 0.70) + top_seam * 0.38, 0.12, 0.85);
++  float roughness_wd = 0.50 + top_seam * 0.18;
++  float roughness_fb = 0.68 + top_soot * 0.05 + top_seam * 0.13;
++
++  float roughness = w_bare_metal    * roughness_bm +
++                    w_painted_metal * roughness_pm +
++                    w_wood          * roughness_wd +
++                    w_fabric        * roughness_fb;
++  roughness = mix(0.68 * (1.0 - w_satin_metal), roughness, airframe_mask)
++      + w_satin_metal * (0.59 + top_seam * 0.06);
++
++  float metallic_pm = 0.48;
++  metallic_pm = mix(metallic_pm, 0.08, top_decal);
++  metallic_pm = mix(metallic_pm, 0.16, top_soot);
++  metallic_pm = mix(metallic_pm, 0.82, top_bright_metal);
++  metallic_pm = mix(metallic_pm, 0.76, top_wear * 0.75);
++  metallic_pm *= (1.0 - top_seam * 0.88);
++
++  float metallic_bm = mix(0.88, 0.10, top_decal) * (1.0 - top_soot * 0.75) * (1.0 - top_seam * 0.88);
++  float metallic = w_bare_metal    * metallic_bm +
++                    w_painted_metal * metallic_pm;
++  metallic = clamp(metallic * airframe_mask, 0.0, 0.92);
++
++  float seam_ao_str = mix(0.24, 0.48, clamp(metal_class + w_wood * 0.65, 0.0, 1.0)) - w_satin_metal * 0.12;
++  float local_ao = clamp(1.0 - top_seam * seam_ao_str, 0.45, 1.0);
++
++  float cc_pm = mix(0.58, 0.30, top_decal);
++  cc_pm = mix(cc_pm, 0.24, top_soot);
++  cc_pm = mix(cc_pm, 0.75, max(top_bright_metal, top_wear));
++  cc_pm *= (1.0 - top_seam * 0.92);
++
++  float cc_bm = 0.55 * (1.0 - top_decal * 0.40) * (1.0 - top_seam * 0.90);
++  float cc_wd = 0.14;
++  float cc_fb = 0.035;
++
++  float top_clearcoat = (w_bare_metal    * cc_bm +
++                         w_painted_metal * cc_pm +
++                         w_wood          * cc_wd +
++                          w_fabric        * cc_fb) * airframe_mask + w_satin_metal * 0.10;
++
++  float ccr_pm = mix(0.15, 0.26, max(top_decal * 0.55, top_soot));
++  ccr_pm = mix(ccr_pm, 0.11, top_bright_metal * 0.65);
++  float top_cc_roughness = w_bare_metal    * 0.12 +
++                           w_painted_metal * ccr_pm +
++                            w_wood          * 0.36 +
++                            w_fabric        * 0.55 +
++                            w_satin_metal   * 0.40;
++
++  // Camera-relative view vector & geometric normal variance anti-aliasing.
++  vec3 V = normalize(-mat3(view_to_world) * passViewPos);
++  vec3 dx = dFdx(N), dy = dFdy(N);
++  float variance = min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.25);
++  roughness = sqrt(clamp(roughness * roughness + variance, 0.025, 1.0));
++  top_cc_roughness = sqrt(clamp(top_cc_roughness * top_cc_roughness + variance, 0.015, 1.0));
++
++  vec3 L = normalize(sun_dir);
++  vec3 H = normalize(V + L);
++
++  float ndotv = clamp(abs(dot(N, V)), 0.001, 1.0);
++  float ndotl = clamp(dot(N, L), 0.0, 1.0);
++  float ndoth = clamp(dot(N, H), 0.0, 1.0);
++  float hdotv = clamp(dot(H, V), 0.0, 1.0);
++
++  vec3 paint_direct = getReflectedDirectLight(direct_incoming, sun_dir, N) * DIRECT_LIGHT_SCALE;
++  vec3 paint_ambient = getReflectedAmbientLight(ambient_incoming, N) * AMBIENT_LIGHT_SCALE * local_ao;
++  vec3 lit_light = paintLightToWorkingSpace(paint_direct + paint_ambient);
++  vec3 unlit_light = paintLightToWorkingSpace(paint_ambient);
++  vec3 direct_work = paintLightToWorkingSpace(direct_incoming);
++
++  // Colored metallic Fresnel F0 from true linear skin reflectance [0..1].
++  vec3 skin_linear = srgbToLinear(top_raw_skin);
++  vec3 metal_tint = mix(skin_linear, vec3(max(dot(skin_linear, lw), 0.16)) * vec3(0.94, 0.97, 1.0), 0.22);
++  vec3 f0_metal = mix(vec3(0.045), clamp(metal_tint * 1.05, vec3(0.08), vec3(0.88)), metallic);
++
++  // Base metallic-paint GGX lobe + multi-scattering compensation (Fdez-Aguera).
++  vec2 dfg_v = envBRDFApprox(roughness, ndotv);
++  vec2 dfg_l = envBRDFApprox(roughness, ndotl);
++  float E_v = dfg_v.x + dfg_v.y;
++  float E_l = dfg_l.x + dfg_l.y;
++  float E_avg = clamp(1.0 - 0.287 * roughness, 0.001, 0.999);
++  vec3 F_base = pbrFresnel(hdotv, f0_metal);
++  vec3 F_avg_m = f0_metal + (vec3(1.0) - f0_metal) * (1.0 / 21.0);
++  vec3 F_ms_m = (F_avg_m * F_avg_m * E_avg) / max(vec3(1.0) - F_avg_m * (1.0 - E_avg), vec3(0.001));
++  float f_ms = ((1.0 - E_v) * (1.0 - E_l)) / max(PBR_PI * (1.0 - E_avg), 0.0001);
++  float D = pbrDistributionGGX(ndoth, roughness);
++  float vis = pbrVisibilitySmithGGXCorrelated(ndotv, ndotl, roughness);
++  vec3 spec_base_direct = D * vis * F_base + f_ms * F_ms_m;
++  vec3 F_ind_base = f0_metal * dfg_v.x + vec3(dfg_v.y) + F_ms_m * (1.0 - E_v);
++
++  // Upper semi-gloss aeronautical clearcoat lobe.
++  float D_cc = pbrDistributionGGX(ndoth, top_cc_roughness);
++  float vis_cc = pbrVisibilitySmithGGXCorrelated(ndotv, ndotl, top_cc_roughness);
++  vec3 F_cc_h = pbrFresnel(hdotv, vec3(0.048));
++  vec3 spec_cc_direct = D_cc * vis_cc * F_cc_h * top_clearcoat;
++  vec2 dfg_cc = envBRDFApprox(top_cc_roughness, ndotv);
++  vec3 F_ind_cc = (vec3(0.048) * dfg_cc.x + vec3(dfg_cc.y)) * top_clearcoat;
++
++  // Live atmospheric sky + horizon + sunlit ground bounce IBL.
++  vec3 R = reflect(-V, N);
++  vec3 top_ground = samplePBRGroundRadiance(ambient_incoming, direct_incoming);
++  vec3 sky_base = samplePBRSky(R, roughness, direct_work, L, ambient_incoming);
++  vec3 sky_cc = samplePBRSky(R, top_cc_roughness, direct_work, L, ambient_incoming);
++  float h_spread_base = mix(0.025, 0.30, roughness);
++  float h_spread_cc = mix(0.012, 0.14, top_cc_roughness);
++  vec3 env_base = mix(top_ground, sky_base, smoothstep(-h_spread_base, h_spread_base, R.z));
++  vec3 env_cc = mix(top_ground, sky_cc, smoothstep(-h_spread_cc, h_spread_cc, R.z));
++
++#if USE_HDR
++  const float TOP_DIRECT_SPEC_SCALE = 0.38;
++  const float TOP_IBL_BASE_SCALE = 0.50;
++  const float TOP_IBL_CC_SCALE = 0.68;
++#else
++  const float TOP_DIRECT_SPEC_SCALE = 1.05;
++  const float TOP_IBL_BASE_SCALE = 0.54;
++  const float TOP_IBL_CC_SCALE = 0.70;
++#endif
++
++  // Energy-conserving diffuse keeps colors deep & shadow contrast rich.
++  float grazing = pow(clamp(1.0 - ndotv, 0.0, 1.0), 3.0);
++  float cc_view_f = 0.048 + 0.952 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
++  float diffuse_energy = (1.0 - metallic * 0.70) * (1.0 - cc_view_f * top_clearcoat * 0.55);
++  vec3 paint_lit = albedo * diffuse_energy * lit_light * 1.02;
++  vec3 paint_unlit = albedo * diffuse_energy * unlit_light * 1.02;
++
++  float ibl_lift = mix(0.70, 1.15, max(smoothstep(-0.15, 0.55, R.z), grazing));
++  vec3 direct_reflection = (spec_base_direct + spec_cc_direct * 0.78) *
++                           direct_work * ndotl * TOP_DIRECT_SPEC_SCALE;
++  vec3 ambient_reflection = (env_base * F_ind_base * TOP_IBL_BASE_SCALE * ibl_lift +
++                             env_cc * F_ind_cc * TOP_IBL_CC_SCALE * ibl_lift) * local_ao;
++
++  float ref_lit = max(dot(paintLightToWorkingSpace(direct_incoming + ambient_incoming), lw), 0.0001);
++  float ref_unlit = max(dot(paintLightToWorkingSpace(ambient_incoming), lw), 0.0001);
++#if USE_HDR
++  float scale_ref = 0.25;
++#else
++  float scale_ref = 0.85;
++#endif
++  float direct_knee = ref_lit * scale_ref * mix(0.32, 0.68, metallic);
++  float direct_cap  = ref_lit * scale_ref * mix(0.85, 1.65, metallic);
++  float amb_knee    = ref_lit * scale_ref * mix(0.32, 0.75, max(metallic, grazing));
++  float amb_cap     = ref_lit * scale_ref * mix(0.85, 1.75, max(metallic, grazing));
++  float unlit_knee  = ref_unlit * scale_ref * mix(0.45, 0.95, max(metallic, grazing));
++  float unlit_cap   = ref_unlit * scale_ref * mix(1.05, 2.00, max(metallic, grazing));
++
++  vec3 paint_reflection_lit = softClampTopReflection(direct_reflection, direct_knee, direct_cap) +
++      softClampTopReflection(ambient_reflection, amb_knee, amb_cap);
++  vec3 paint_reflection_unlit = softClampTopReflection(ambient_reflection, unlit_knee, unlit_cap);
++
++  vec3 corrected_lit = paint_lit + paint_reflection_lit;
++  vec3 corrected_unlit = paint_unlit + paint_reflection_unlit;
++#if USE_HDR
++  lit = max(corrected_lit, vec3(0.0));
++  unlit = max(corrected_unlit, vec3(0.0));
++#else
++  lit = linearToSrgb(max(corrected_lit, vec3(0.0)));
++  unlit = linearToSrgb(max(corrected_unlit, vec3(0.0)));
++#endif
++}
++
++void shadeObject(vec3 tex_rgb, float tex_alpha, vec3 view_dir,
++                 vec3 ambient_incoming, vec3 direct_incoming,
++                 out vec3 lit, out vec3 unlit)
++{
++  bool is_projected_shadow = !bool(IS_RENDER0) && pass_color.a < 0.999 &&
++                             all(lessThan(pass_color.rgb, vec3(0.5)));
++  if (pbr_surface_mode != 0 && !is_projected_shadow && (pbr_marking_paint || tex_alpha >= 0.95))
++  {
++    getAircraftMetallicPBR(tex_rgb, ambient_incoming, direct_incoming, lit, unlit);
++    return;
++  }
++
++  vec3 light_direct = getReflectedDirectLight(direct_incoming, sun_dir, pass_normal) * DIRECT_LIGHT_SCALE;
++  vec3 light_ambient = getReflectedAmbientLight(ambient_incoming, pass_normal) * AMBIENT_LIGHT_SCALE;
++  vec3 light_specular = getSpecular(view_dir, direct_incoming);
++
++  lit = tex_rgb * (light_direct + light_ambient) + light_specular;
++  unlit = tex_rgb * light_ambient;
++}
++
++
+ #if ENABLE_UNLIT_OUTPUT
+ 
+ void main()
+@@ -78,36 +503,25 @@ void main()
+   }
+   #else
+   {
+-    vec3 view_dir = normalize(cameraPosWorld - passObjectPos);
++    vec3 view_dir = normalize(camera_pos - passObjectPos);
+ 
+     vec4 tex_color = texture2D(sampler_0, pass_texcoord);
+     tex_color.xyz = textureColorCorrection(tex_color.xyz);
+ 
+-//     vec3 light_ambient_incoming;
+-//     vec3 light_direct_incoming;
+-//     getIncomingLight(passObjectPos, light_ambient_incoming, light_direct_incoming);
+-//
+-//     vec3 light_direct = getReflectedDirectLight(pass_normal, light_direct_incoming);
+-//     vec3 light_ambient = getReflectedAmbientLight(pass_normal, light_ambient_incoming);
+-    vec3 light_direct;
+-    vec3 light_ambient;
+-    getReflectedObjectLight(passObjectPos, normal, light_direct, light_ambient);
+-
+-    light_direct *= DIRECT_LIGHT_SCALE;
+-    light_ambient *= AMBIENT_LIGHT_SCALE;
+-
+-    vec3 light_specular = getSpecular(view_dir, light_direct_incoming);
++    LightParams light;
++    getIncomingLight(passObjectPos, light);
+ 
+-    vec3 color = tex_color.xyz * (light_direct + light_ambient) + light_specular;
++    vec3 color;
++    vec3 color_unlit;
++    shadeObject(tex_color.xyz, tex_color.a, view_dir,
++                light.ambient, light.sun, color, color_unlit);
+ 
+-    //FIXME explain
+     #if IS_RENDER0
+     {
+-      vec3 color_unlit = tex_color.xyz * light_ambient;
+-
+       out_color0.a = tex_color.a;
+       out_color1.a = tex_color.a;
+-      fogAndToneMap(color, color_unlit, out_color0.xyz, out_color1.xyz);
++      out_color0.xyz = fogAndToneMap(color);
++      out_color1.xyz = fogAndToneMap(color_unlit);
+     }
+     #else
+     {
+@@ -115,7 +529,6 @@ void main()
+       out_color0.a = tex_color.a;
+     }
+     #endif
+-
+   }
+   #endif
+ }
+@@ -133,22 +546,18 @@ void main()
+   {
+     gl_FragColor = texture2D(sampler_0, pass_texcoord);
+ 
+-    vec3 view_dir = normalize(camera_pos - passObjectPos); //FIXME avoid using world coordinates
++    vec3 view_dir = normalize(camera_pos - passObjectPos);
+ 
+     gl_FragColor.xyz = textureColorCorrection(gl_FragColor.xyz);
+ 
+     LightParams light;
+     getIncomingLight(passObjectPos, light);
+ 
+-    vec3 light_direct = getReflectedDirectLight(light.sun, sun_dir, pass_normal);
+-    vec3 light_ambient = getReflectedAmbientLight(light.ambient, pass_normal);
+-
+-    light_direct *= DIRECT_LIGHT_SCALE;
+-    light_ambient *= AMBIENT_LIGHT_SCALE;
+-
+-    vec3 light_specular = getSpecular(view_dir, light.sun);
+-
+-    gl_FragColor.xyz = gl_FragColor.xyz * (light_direct + light_ambient) + light_specular;
++    vec3 lit;
++    vec3 unlit;
++    shadeObject(gl_FragColor.xyz, gl_FragColor.a, view_dir,
++                light.ambient, light.sun, lit, unlit);
++    gl_FragColor.xyz = lit;
+   }
+   #endif
+ 
+diff --git a/object_shaders/VAObjectsN.vert b/object_shaders/VAObjectsN.vert
+index 61875eb..dfdf33f 100644
+--- a/object_shaders/VAObjectsN.vert
++++ b/object_shaders/VAObjectsN.vert
+@@ -6,6 +6,7 @@ uniform mat4 view_to_world;
+ 
+ varying vec3 passObjectPos;
+ varying vec3 passObjectPosFlat;
++varying vec3 passViewPos;
+ 
+ layout(std140) uniform local_vertex_parameters
+ {
+@@ -38,6 +39,7 @@ void il2_main()
+   vec4 model_pos = model_rotation * gl_Vertex;
+ 
+   vec4 viewPos = gl_ModelViewMatrix * model_pos;
++  passViewPos = viewPos.xyz;
+ 
+   passObjectPos = (view_to_world * viewPos).xyz;
+   passObjectPosFlat = passObjectPos;
+diff --git a/pbr_aircraft_materials.ini b/pbr_aircraft_materials.ini
+new file mode 100644
+index 0000000..9bcb147
+--- /dev/null
++++ b/pbr_aircraft_materials.ini
+@@ -0,0 +1,273 @@
++; =============================================================================
++; IL2GE Metallic PBR Mod — Aircraft Material Rules Config
++; =============================================================================
++; Defines which surface material class each aircraft family & 3D mesh chunk
++; receives when IL2GE automatically rasterizes the per-aircraft UV part mask
++; from SFS `hier.him` + `.msh` geometry at model load time.
++;
++; Material classes:
++;   metal       - Painted duralumin + clearcoat (automatically switches to
++;                 polished bare aluminum on silver/unpainted skin areas)
++;   bare_metal  - Forced bare / polished aluminum
++;   satin_metal - Satin paint over metal; no bare-metal inference from skin color
++;   wood        - Lacquered / painted molded plywood (delta-drevesina)
++;   fabric      - Doped taut linen / percale over frame (control surfaces, etc.)
++;
++; Matching rules:
++;   1) Aircraft family section header: [Family:<pattern>]
++;      Wildcards `*` (any chars) and `?` (single char) are matched
++;      case-insensitively against the plane folder name in `3DO/Plane/<Name>/`.
++;      Most specific (longest non-wildcard pattern) wins, e.g. `Yak-9P*`
++;      beats `Yak-9*`, which beats `*`.
++;   2) Inside a family section:
++;      `default = <class>` sets the fallback class for the whole skin atlas.
++;      Any other key is a wildcard pattern matched case-insensitively against
++;      the D0 chunk name in `hier.him` (e.g. Engine*, CF*, Wing*, Wing*In*,
++;      Flap*, Arone*, Tail*, Keel*, Rudder*, Stab*, Vator*).
++;      More specific chunk patterns override less specific ones (e.g.
++;      `Wing*In* = metal` overrides `Wing* = wood`), and movable control
++;      surfaces are applied cleanly on top of base fuselage/wing islands.
++; =============================================================================
++
++; Fallback for any unlisted stock or modded aircraft: adaptive metal PBR
++[Family:*]
++default = metal
++
++; -----------------------------------------------------------------------------
++; YAKOVLEV FIGHTERS (Yak-1, Yak-3, Yak-7, Yak-9, Yak-15)
++; -----------------------------------------------------------------------------
++
++; Yak-1/1B, Yak-7, Yak-9/9U and Yak-3 share a continuous painted finish
++; across the CF/Tail fuselage join. Use the family default on both chunks.
++; Keep the metal cowling and fabric-covered controls separate.
++[Family:Yak-1*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++[Family:Yak-7*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++[Family:Yak-9*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; Yak-9P: late all-metal Yak-9 variant (modpacks).
++[Family:Yak-9P*]
++default = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++[Family:Yak-3*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; Yak-15 / Yak-17 / Yak-23 jet fighters: all-metal stressed skin.
++[Family:Yak-15*]
++default = metal
++
++[Family:Yak-17*]
++default = metal
++
++[Family:Yak-23*]
++default = metal
++
++; -----------------------------------------------------------------------------
++; LAVOCHKIN / LAGG FIGHTERS (LaGG-3, La-5, La-7, La-9, La-11)
++; -----------------------------------------------------------------------------
++
++; LaGG-3 (all series, IT, RD): delta-drevesina & birch plywood airframe,
++; metal cowl & flaps, fabric ailerons/rudder/elevators.
++[Family:LaGG-3*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; La-5 / La-5F / La-5FN: lacquered plywood fuselage & wings, metal radial cowling
++; & forward panels & split flaps, fabric movable control surfaces.
++[Family:La-5*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; La-7 / La-7(3xB20) / La-7R: refined lacquered wood airframe, metal cowl & flaps,
++; fabric ailerons, rudder and elevators.
++[Family:La-7*]
++default = wood
++Engine* = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; La-9 / La-11 (modpacks): all-metal Lavochkin fighters.
++[Family:La-9*]
++default = metal
++
++[Family:La-11*]
++default = metal
++
++; -----------------------------------------------------------------------------
++; MIKOYAN-GUREVICH FIGHTERS (MiG-3, I-250, MiG-9, MiG-15)
++; -----------------------------------------------------------------------------
++
++; MiG-3 (all series, AM-38, ShVAK, ud, U): metal forward fuselage & center wing,
++; molded bakelite plywood rear fuselage & outer wings, fabric control surfaces.
++[Family:MiG-3*]
++default = wood
++Engine* = metal
++CF*     = metal
++Wing*In* = metal
++Wing*Mid* = wood
++Wing*Out* = wood
++Tail*   = wood
++Keel*   = wood
++Stab*   = wood
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; I-250 (MiG-13) mixed powerplant fighter: all-metal stressed skin, fabric controls.
++[Family:I-250*]
++default = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; MiG-9 / MiG-15 / MiG-17 jets: all-metal stressed duralumin skin.
++[Family:MiG-9*]
++default = metal
++
++[Family:MiG-15*]
++default = metal
++
++; -----------------------------------------------------------------------------
++; POLIKARPOV & ROCKET/HEAVY SOVIET FIGHTERS (I-15, I-153, I-16, I-185, BI, Pe-3)
++; -----------------------------------------------------------------------------
++
++; I-15 / I-15bis / I-153 Chaika: metal nose/cowl, doped fabric wings, fuselage & tail.
++[Family:I-15*]
++default = fabric
++Engine* = metal
++
++; I-16: metal cowling, plywood fuselage and upper center section,
++; doped fabric outer wings. The center section mesh also includes metal panels;
++; use the plywood finish for the whole chunk to avoid a broad metallic patch.
++[Family:I-16*]
++default = wood
++Engine*  = metal
++Wing*In* = wood
++Wing*Mid* = fabric
++Wing*Out* = fabric
++Stab*    = fabric
++Flap*    = fabric
++Arone*   = fabric
++Rudder*  = fabric
++Vator*   = fabric
++
++; I-185 (M-71 / M-82A): metal cowl & wing skin, plywood monocoque fuselage,
++; fabric movable control surfaces.
++[Family:I-185*]
++default = wood
++Engine* = metal
++Wing*   = metal
++Flap*   = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; BI-1 / BI-6 rocket interceptor: molded plywood airframe, metal nose/tail fairing,
++; doped fabric movable control surfaces.
++[Family:BI-*]
++default = wood
++Engine* = metal
++Flap*   = fabric
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; Pe-3 / Pe-3bis heavy fighter: all-metal airframe, fabric movable control surfaces.
++[Family:Pe-3*]
++default = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; Il-2I single-seat fighter conversion: metal forward/wing, wooden rear, fabric controls.
++[Family:Il-2I*]
++default = metal
++Tail*   = wood
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++; Ju 87: keep the painted metal finish continuous across the fuselage and cowl.
++[Family:Ju-87*]
++default = satin_metal
++
++; -----------------------------------------------------------------------------
++; LEND-LEASE & ALLIED REFERENCE EXAMPLES
++; -----------------------------------------------------------------------------
++
++; All P-51 Mustangs: 100% metal skin (adaptive painted/bare aluminum)
++[Family:P-51*]
++default = metal
++
++; P-39 Airacobra / P-63 Kingcobra / P-40 / P-47: metal airframe, fabric controls
++[Family:P-39*]
++default = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++[Family:P-63*]
++default = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++[Family:P-40*]
++default = metal
++Arone*  = fabric
++Rudder* = fabric
++Vator*  = fabric
++
++[Family:P-47*]
++default = metal
++
++; Hawker Hurricane: metal cowling and wings. Keep the fuselage finish continuous
++; across the CF/Tail split, which cuts through the fabric-covered rear fuselage.
++[Family:Hurricane*]
++default = fabric
++Engine* = metal
++Wing*   = metal
++
++; Supermarine Spitfire: all-metal stressed skin, fabric rudder & elevators
++[Family:Spitfire*]
++default = metal
++Rudder* = fabric
++Vator*  = fabric

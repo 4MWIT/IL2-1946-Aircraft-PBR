@@ -1,0 +1,25 @@
+{
+  "version": "0.3",
+  "engines": {
+    "77ab1c9c6ded4e29ff586c767e4f166dbef7de6f36ec1a4ae50e703d31740f4a": "0.1.0",
+    "83899b3c3e88f6a7cc4b5b8a766ff3781ec6f52dc9ef401c95b4f5437057658e": "0.2.0",
+    "3653eeeee4f4555afaf8c182f39223dcb569ba355844a0d840940a0278f5d08f": "0.3.0",
+    "68bc451564e15045380b55a237255728ae5bb45b43622f513b95282b758217aa": "99f6f3d",
+    "0c397b2ddb245e354ce01e84c7338d41c83531b849aa696082f05a61a3d01b7e": "99f6f3d",
+    "a1d954649af3b512be913784b9b00bdbaa613ac41244f8e8c24de6c18ca33ff5": "1c47bf9",
+    "cacbce2e87e7b95544b76d23b3213ed4e612bbd82b0544c48903aded9d22b83a": "1c47bf9",
+    "971287a4821539f946ce7608883315bef57fbc6e30ec3d427f3c480ca93263be": "586e606e",
+    "e04aa742ee8fa6f6cbdc52ec11e8d1df51e04175d731e749193b3a3dc3e20eca": "586e606e"
+  },
+  "selectors": [
+    "5bf131c91f954dd4604c96329e5b0f7a3c46bc21b9589f8e9fd9c36a2d213cbc"
+  ],
+  "virtual_machines": [
+    "f177d01ba9a87648cd0ebd900197c5fa67be7e665a5f98a5ffa30e290adb6b4e"
+  ],
+  "payload": {
+    "il2ge/addons/aircraft-pbr/aircraft_pbr.dll": "0219eb747c6e9783f5cea857460bfc6f7b9304d53001afdbbf9dd2401336c1a8",
+    "il2ge/addons/aircraft-pbr/pbr_aircraft_materials.ini": "a2dbde303d5b2779d6a80657c4345ba373513cd50e1ed59681ebbfe8d125fdc1",
+    "il2ge/addons/aircraft-pbr/aircraft_material.glsl": "33c5496a91b60cea156c53e4137d762d0486b7fd4cf4665cff254de7819ca5d0"
+  }
+}
